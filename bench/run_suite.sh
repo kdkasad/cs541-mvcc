@@ -1,5 +1,5 @@
 #!/bin/sh
-set -eu
+set -eux
 cd "$(dirname "$0")/.."
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
     echo "working tree has uncommitted changes; commit them first" >&2
