@@ -1,36 +1,15 @@
 # CS 541 MVCC-R project
 
-## How to benchmark
-
-Use a Release build (Debug is much slower and prints debug messages). The benchmark prints an
-aligned table by default; pass `--csv` for CSV.
-
+## How to run benchmark suite
 ```sh
-make -S . -B build-release -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
-cmake --build build-release
-./build-release/cs541_mvcc_bench
-./build-release/cs541_mvcc_bench --csv > results.csv
+$ ./bench/run_suite.sh all 3
 ```
+Requires CMake and a C++ compiler that supports C++23 or newer.
+If it fails to compile, you may need a newer toolchain.
 
-The sweep is defined in `bench/main.cpp`. Each run does a fixed number of transactions per
-thread rather than running for a fixed time, since there's no GC and memory grows with every
-write.
-
-
-### Known behaviors
-- **Throughput drops as threads increase.** Every transaction takes the single
-  `TransactionManager` mutex 3 times (begin, commit timestamp, removal). Under contention
-  most CPU time goes to the OS putting waiting threads to sleep. Larson et al. use atomic
-  counters instead.
-- **The 10-key contention run looks better than 100 keys.** It has fewer aborts and higher
-  throughput. Threads rarely sleep in the OS there, so transactions finish faster and have
-  less time to be invalidated. This reflects mutex/OS scheduling, not MVCC; use 10000 → 100
-  keys as the contention curve.
-- **Some aborts are due to missing commit dependencies.** `read_miss` aborts, and some
-  `validation` aborts, happen when a transaction runs into another one that is preparing.
-  Larson et al. would wait instead of aborting.
-
-
+The full benchmark suite takes a long time to run (45 minutes in our experiment).
+To take less time, you can reduce the number of repetitions by changing the `3` in the command to a `1`.
+Note that this may make the results less accurate and introduce more noise.
 
 
 ## How to run tests
@@ -39,13 +18,11 @@ write.
 cmake -S . -B build -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
 ctest --test-dir build --output-on-failure
-./build/cs541_mvcc_demo # this also exists but doesn't do much rn
 ```
+Requires the `ctest` tool.
 
 
 ## Differences from Larson et al.
-
-### Intentional
 - Fixed set of keys. The keys and their initial values must be created when the
   database is created. Insert/delete operations are not supported.
   - This means phantom detection is not needed.
