@@ -1,10 +1,15 @@
 #pragma once
 
+#include "cs541_mvcc/mutex_wrapper/mutex.hpp"
 #include "cs541_mvcc/version.hpp"
 
+#include <array>
+#include <atomic>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 namespace cs541_mvcc {
@@ -20,8 +25,10 @@ struct Committed {
 using TxnStatus = std::variant<Active, Aborted, Preparing, Committed>;
 
 class TxnMetadata {
-    mutex_wrapper::Mutex<TxnStatus> status_;
+    /// State in the top 2 bits, end timestamp in the rest.
+    std::atomic<std::uint64_t> status_;
     friend class Transaction;
+    friend class TransactionManager;
 
 public:
     const TxnId id;
@@ -31,8 +38,8 @@ public:
 };
 
 struct WriteEntry {
-    std::shared_ptr<Version> old;
-    std::shared_ptr<Version> new_version;
+    Version* old;
+    Version* new_version;
 };
 
 enum class WriteError {
@@ -42,36 +49,52 @@ enum class WriteError {
     /// Another transaction updated the same key during our transaction.
     Conflict,
 };
-enum class CommitError { NotSerializable };
+enum class CommitError {
+    /// Optimistic validation failed. The transaction was aborted.
+    NotSerializable,
+};
 
 class Transaction;
-class TransactionManager : public std::enable_shared_from_this<TransactionManager> {
-    struct TransactionManagerInner {
-        std::uint64_t next_id = 1;
-        std::uint64_t next_timestamp = 1;
-        std::unordered_map<std::uint64_t, std::shared_ptr<TxnMetadata>> transactions;
+class TransactionManager {
+    static constexpr std::size_t SHARDS = 64;
+    /// Each thread takes transaction IDs in blocks of this size, so it doesn't touch a shared
+    /// counter on every begin(). A block maps to one shard, so a thread mostly uses its own shard.
+    static constexpr std::uint64_t ID_BLOCK = 1024;
+
+    /// The global timestamp counter, which gets its own cache line.
+    alignas(128) std::atomic<std::uint64_t> next_timestamp_{1};
+    struct alignas(128) Shard {
+        mutex_wrapper::Mutex<std::unordered_map<std::uint64_t, std::shared_ptr<TxnMetadata>>> txns;
     };
-    mutex_wrapper::Mutex<TransactionManagerInner> inner_;
-    TransactionManager();
+    std::array<Shard, SHARDS> shards_;
+
+    TransactionManager() = default;
+    Shard& shard(TxnId id) const;
     void remove(TxnId id);
     friend class Transaction;
 
 public:
     static std::shared_ptr<TransactionManager> create();
+    /// The manager must outlive every Transaction it creates.
     Transaction begin();
-    std::shared_ptr<TxnMetadata> get(TxnId id) const;
+    /// Status of a transaction, or nullopt if it has terminated (left the transaction table).
+    /// Never returns Preparing with a pending end timestamp, waits for the timestamp instead.
+    std::optional<TxnStatus> status_of(TxnId id) const;
 };
 
 class Transaction {
     std::shared_ptr<TxnMetadata> metadata_;
-    std::vector<std::shared_ptr<Version>> read_set_;
+    /// Versions read by optimistic reads, validated at commit.
+    std::vector<const Version*> read_set_;
     std::unordered_map<Key, WriteEntry> write_set_;
-    std::shared_ptr<TransactionManager> manager_;
-    Transaction(std::shared_ptr<TxnMetadata> metadata, std::shared_ptr<TransactionManager> manager);
+    /// Plain pointer: a shared_ptr would bump one shared refcount on every begin and end.
+    TransactionManager* manager_;
+    Transaction(std::shared_ptr<TxnMetadata> metadata, TransactionManager* manager);
     friend class TransactionManager;
     /// Panic if called on an aborted/committed transaction
     void panic_if_not_active() const;
     std::optional<Value> optimistic_read_impl(const Store& store, Key key);
+    std::expected<void, CommitError> commit(const Store& store);
 
 public:
     // allow move but not copy
@@ -82,8 +105,10 @@ public:
 
     std::optional<Value> optimistic_read(const Store& store, Key key);
     std::optional<std::vector<Value>> optimistic_scan(const Store& store);
+    std::expected<void, CommitError> optimistic_commit(const Store& store);
+
+    /// A conflict doesn't abort the transaction, the caller decides.
     std::expected<void, WriteError> write(const Store& store, Key key, Value value);
     void abort(const Store& store);
-    std::expected<void, CommitError> optimistic_commit(const Store& store);
 };
 }

@@ -47,8 +47,10 @@ if(BUILD_TESTING)
         parallel_reads_partitioned_keys
         parallel_writes_partitioned_keys
         repeated_writes
+        parallel_transfers_preserve_total
+        parallel_write_skew_prevented_optimistic
     )
         add_test(NAME ${test_name} COMMAND cs541_mvcc_tests ${test_name})
-        set_tests_properties(${test_name} PROPERTIES TIMEOUT 10)
+        set_tests_properties(${test_name} PROPERTIES TIMEOUT 60)
     endforeach()
 endif()

@@ -68,17 +68,6 @@ void run_thread(const Store& store, TransactionManager& manager, const WorkloadC
     }
 }
 
-// Unlink chains one version at a time; default shared_ptr destruction recurses and can overflow.
-void free_version_chains(const Store& store) {
-    for (const auto key : store.key_range()) {
-        auto version = store.get_latest_version(key);
-        while (version) {
-            // Separate statement so the lock is released before `version` may be freed.
-            auto previous = std::exchange(*version->previous.lock(), nullptr);
-            version = std::move(previous);
-        }
-    }
-}
 }
 
 WorkloadResult run_workload(const WorkloadConfig& config) {
@@ -112,7 +101,6 @@ WorkloadResult run_workload(const WorkloadConfig& config) {
                                          result.commit_latencies_ns.begin(),
                                          result.commit_latencies_ns.end());
     }
-    free_version_chains(store);
     return total;
 }
 }

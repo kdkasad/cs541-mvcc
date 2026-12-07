@@ -2,7 +2,11 @@
 #include "cs541_mvcc/lib.hpp"
 
 #include <iostream>
+#include <atomic>
+#include <chrono>
+#include <latch>
 #include <numeric>
+#include <random>
 #include <string_view>
 #include <thread>
 
@@ -254,6 +258,133 @@ void parallel_writes_partitioned_keys() {
     ASSERT(t.optimistic_commit(store).has_value());
 }
 
+// Writers move 1 unit between random keys while readers scan. Every snapshot a reader sees, and
+// the final state, must have the same total. Exercises concurrent conflicting writes and aborts.
+void parallel_transfers_preserve_total() {
+    constexpr std::size_t N_KEYS = 16;
+    constexpr std::size_t N_WRITERS = 8;
+    constexpr std::size_t N_READERS = 4;
+    constexpr std::size_t TXNS_PER_WRITER = 2000;
+    const Store store(std::vector<Value>(N_KEYS, 1000));
+    // Unsigned wraparound keeps the total unchanged mod 2^64.
+    const Value total = N_KEYS * 1000;
+    auto manager = TransactionManager::create();
+    std::atomic<bool> failed{false};
+    std::atomic<std::size_t> commits{0};
+    std::atomic<std::size_t> writers_left{N_WRITERS};
+    std::vector<std::thread> threads;
+    for (std::size_t i = 0; i < N_WRITERS; i++) {
+        threads.emplace_back([&, i] {
+            std::mt19937_64 rng(i);
+            std::uniform_int_distribution<Key> dist(0, N_KEYS - 1);
+            for (std::size_t j = 0; j < TXNS_PER_WRITER; j++) {
+                const Key from = dist(rng);
+                Key to = dist(rng);
+                if (to == from) {
+                    to = (to + 1) % N_KEYS;
+                }
+                auto t = manager->begin();
+                const auto a = t.optimistic_read(store, from);
+                const auto b = t.optimistic_read(store, to);
+                if (!a || !b || !t.write(store, from, *a - 1) || !t.write(store, to, *b + 1)) {
+                    t.abort(store);
+                    continue;
+                }
+                if (t.optimistic_commit(store).has_value()) {
+                    commits++;
+                }
+            }
+            writers_left--;
+        });
+    }
+    for (std::size_t i = 0; i < N_READERS; i++) {
+        threads.emplace_back([&, i] {
+            while (writers_left > 0) {
+                auto t = manager->begin();
+                const auto values = t.optimistic_scan(store);
+                if (!values) {
+                    t.abort(store);
+                    continue;
+                }
+                if (std::accumulate(values->begin(), values->end(), Value{0}) != total) {
+                    failed = true;
+                }
+                (void)t.optimistic_commit(store);
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    ASSERT(!failed);
+    ASSERT(commits > 0);
+    auto t = manager->begin();
+    const auto values = t.optimistic_scan(store);
+    ASSERT(values.has_value());
+    ASSERT_EQ(total, std::accumulate(values->begin(), values->end(), Value{0}));
+}
+
+// "Doctors on call": pairs of keys start at (1, 1). A transaction reads a pair and, if both are 1,
+// sets one of them to 0; another kind sets a 0 back to 1. Serializable execution keeps every pair's
+// sum >= 1. Write skew (two transactions each zeroing a different key) would break it.
+void parallel_write_skew_prevented() {
+    constexpr std::size_t N_PAIRS = 4;
+    constexpr std::size_t N_THREADS = 8;
+    constexpr std::size_t TXNS_PER_THREAD = 3000;
+    const Store store(std::vector<Value>(2 * N_PAIRS, 1));
+    auto manager = TransactionManager::create();
+    std::atomic<bool> failed{false};
+    std::atomic<std::size_t> zeroed{0};
+    std::vector<std::thread> threads;
+    for (std::size_t i = 0; i < N_THREADS; i++) {
+        threads.emplace_back([&, i] {
+            std::mt19937_64 rng(i);
+            for (std::size_t j = 0; j < TXNS_PER_THREAD; j++) {
+                const Key x = 2 * (rng() % N_PAIRS);
+                const Key y = x + 1;
+                auto t = manager->begin();
+                const auto vx = t.optimistic_read(store, x);
+                const auto vy = t.optimistic_read(store, y);
+                if (!vx || !vy) {
+                    t.abort(store);
+                    continue;
+                }
+                if (*vx + *vy < 1) {
+                    failed = true;
+                }
+                bool ok = true;
+                bool zeroing = false;
+                if (*vx == 1 && *vy == 1) {
+                    ok = t.write(store, rng() % 2 == 0 ? x : y, 0).has_value();
+                    zeroing = true;
+                } else if (*vx == 0) {
+                    ok = t.write(store, x, 1).has_value();
+                } else if (*vy == 0) {
+                    ok = t.write(store, y, 1).has_value();
+                }
+                if (!ok) {
+                    t.abort(store);
+                    continue;
+                }
+                if (t.optimistic_commit(store).has_value() && zeroing) {
+                    zeroed++;
+                }
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    ASSERT(!failed);
+    ASSERT(zeroed > 0);
+    auto t = manager->begin();
+    const auto values = t.optimistic_scan(store);
+    ASSERT(values.has_value());
+    for (std::size_t p = 0; p < N_PAIRS; p++) {
+        ASSERT((*values)[2 * p] + (*values)[2 * p + 1] >= 1);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) {
         return 2;
@@ -322,6 +453,14 @@ int main(int argc, char** argv) {
         }
         if (std::string_view(argv[1]) == "parallel_writes_partitioned_keys") {
             parallel_writes_partitioned_keys();
+            return 0;
+        }
+        if (std::string_view(argv[1]) == "parallel_transfers_preserve_total") {
+            parallel_transfers_preserve_total();
+            return 0;
+        }
+        if (std::string_view(argv[1]) == "parallel_write_skew_prevented_optimistic") {
+            parallel_write_skew_prevented();
             return 0;
         }
         if (std::string_view(argv[1]) == "repeated_writes") {
