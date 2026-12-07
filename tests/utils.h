@@ -27,17 +27,17 @@ static void print_boundary(const TxnIdOrTimestamp& boundary) {
     }
 }
 
-[[maybe_unused]] static void print_version_chain(std::shared_ptr<Version> head) {
-    auto current = std::move(head);
+[[maybe_unused]] static void print_version_chain(const Version* head) {
+    auto current = head;
     std::cout << "Start version chain\n";
     while (current) {
         auto version = current;
         std::cout << "begin = ";
-        print_boundary(*version->begin.lock());
+        print_boundary(word::decode(version->begin.load()));
         std::cout << ", end = ";
-        print_boundary(*version->end.lock());
-        std::cout << ", key = " << version->key << ", value = " << version->value << '\n';
-        current = *version->previous.lock();
+        print_boundary(word::decode(version->end.load()));
+        std::cout << ", key = " << version->key << ", value = " << version->value.load() << '\n';
+        current = version->previous;
     }
     std::cout << "End version chain" << std::endl;
 }
