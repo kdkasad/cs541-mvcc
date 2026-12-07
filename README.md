@@ -11,6 +11,8 @@ The full benchmark suite takes a long time to run (45 minutes in our experiment)
 To take less time, you can reduce the number of repetitions by changing the `3` in the command to a `1`.
 Note that this may make the results less accurate and introduce more noise.
 
+The results will be placed in a subdirectory of `results/`.
+
 
 ## How to run tests
 
