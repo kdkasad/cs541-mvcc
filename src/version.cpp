@@ -56,6 +56,10 @@ bool Version::is_visible_at(Timestamp ts, TxnId reader,
             // Infinity is larger than any read time.
             return ts < word::ts(e);
         }
+        if (!word::has_writer(e)) {
+            // Only read locked: still infinity.
+            return true;
+        }
         const auto writer = word::txn(e);
         const auto status = txn_manager.status_of(writer);
         if (!status) {

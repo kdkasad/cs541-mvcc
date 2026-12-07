@@ -48,7 +48,20 @@ if(BUILD_TESTING)
         parallel_writes_partitioned_keys
         repeated_writes
         parallel_transfers_preserve_total
+        parallel_transfers_preserve_total_pessimistic
+        parallel_transfers_preserve_total_mixed
         parallel_write_skew_prevented_optimistic
+        parallel_write_skew_prevented_pessimistic
+        parallel_write_skew_prevented_mixed
+        pessimistic_read_sees_latest_commit
+        read_lock_delays_writer_commit
+        optimistic_writer_honors_read_lock
+        read_lock_on_write_locked_version_delays_writer
+        no_more_read_locks_after_last_release
+        read_lock_upgrade
+        pessimistic_write_skew_is_prevented
+        pessimistic_concurrent_write_skew_is_prevented
+        pessimistic_abort_releases_locks
     )
         add_test(NAME ${test_name} COMMAND cs541_mvcc_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 60)

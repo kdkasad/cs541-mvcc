@@ -1,6 +1,7 @@
 #include "cs541_mvcc/transaction.hpp"
 #include "cs541_mvcc/store.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include <thread>
@@ -35,6 +36,8 @@ TxnStatus decode(std::uint64_t w) {
     std::unreachable();
 }
 
+constexpr std::uint64_t NO_MORE_WAIT_FORS = std::uint64_t{1} << 63;
+
 std::atomic<std::uint64_t> next_id_block{1};
 
 TxnId next_txn_id(std::uint64_t block_size) {
@@ -53,20 +56,36 @@ TxnMetadata::TxnMetadata(TxnId id, Timestamp begin_ts)
 
 TxnStatus TxnMetadata::status() const { return decode(status_.load()); }
 
-std::shared_ptr<TransactionManager> TransactionManager::create() {
-    return std::shared_ptr<TransactionManager>(new TransactionManager());
+bool TxnMetadata::try_add_wait_for() {
+    auto w = wait_for_.load();
+    do {
+        if ((w & NO_MORE_WAIT_FORS) != 0) {
+            return false;
+        }
+    } while (!wait_for_.compare_exchange_weak(w, w + 1));
+    return true;
+}
+
+void TxnMetadata::release_wait_for() { wait_for_.fetch_sub(1); }
+
+TransactionManager::TransactionManager(std::chrono::microseconds wait_timeout)
+    : wait_timeout_(wait_timeout) {}
+
+std::shared_ptr<TransactionManager>
+TransactionManager::create(std::chrono::microseconds wait_timeout) {
+    return std::shared_ptr<TransactionManager>(new TransactionManager(wait_timeout));
 }
 
 TransactionManager::Shard& TransactionManager::shard(TxnId id) const {
     return const_cast<Shard&>(shards_[(id.value / ID_BLOCK) % SHARDS]);
 }
 
-Transaction TransactionManager::begin() {
+Transaction TransactionManager::begin(Mode mode) {
     const TxnId id = next_txn_id(ID_BLOCK);
     const Timestamp begin_ts{next_timestamp_.fetch_add(1)};
     auto metadata = std::make_shared<TxnMetadata>(id, begin_ts);
     shard(id).txns.lock()->emplace(id.value, metadata);
-    return Transaction(std::move(metadata), this);
+    return Transaction(std::move(metadata), mode, this);
 }
 
 std::optional<TxnStatus> TransactionManager::status_of(TxnId id) const {
@@ -89,11 +108,35 @@ std::optional<TxnStatus> TransactionManager::status_of(TxnId id) const {
     }
 }
 
+Timestamp TransactionManager::current_time() const { return Timestamp{next_timestamp_.load()}; }
+
+TransactionManager::AddWaitFor TransactionManager::add_wait_for(TxnId id) const {
+    auto txns = shard(id).txns.lock();
+    const auto found = txns->find(id.value);
+    if (found == txns->end()) {
+        return AddWaitFor::NotFound;
+    }
+    return found->second->try_add_wait_for() ? AddWaitFor::Added : AddWaitFor::Refused;
+}
+
+void TransactionManager::release_wait_for(TxnId id) const {
+    auto txns = shard(id).txns.lock();
+    const auto found = txns->find(id.value);
+    if (found != txns->end()) {
+        found->second->release_wait_for();
+    }
+}
+
 void TransactionManager::remove(TxnId id) { shard(id).txns.lock()->erase(id.value); }
 
-Transaction::Transaction(std::shared_ptr<TxnMetadata> metadata, TransactionManager* manager)
-    : metadata_(std::move(metadata)), manager_(manager) {
-    read_set_.reserve(16);
+Transaction::Transaction(std::shared_ptr<TxnMetadata> metadata, Mode mode,
+                         TransactionManager* manager)
+    : metadata_(std::move(metadata)), mode_(mode), manager_(manager) {
+    if (mode == Mode::Optimistic) {
+        read_set_.reserve(16);
+    } else {
+        read_locks_.reserve(16);
+    }
 }
 
 void Transaction::panic_if_not_active() const {
@@ -102,11 +145,19 @@ void Transaction::panic_if_not_active() const {
     }
 }
 
+void Transaction::panic_if_not_mode(Mode mode) const {
+    if (mode_ != mode) {
+        throw std::logic_error(mode == Mode::Optimistic ? "transaction must be optimistic"
+                                                        : "transaction must be pessimistic");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Optimistic reads
 
 std::optional<Value> Transaction::optimistic_read(const Store& store, Key key) {
     panic_if_not_active();
+    panic_if_not_mode(Mode::Optimistic);
     return optimistic_read_impl(store, key);
 }
 
@@ -124,6 +175,7 @@ std::optional<Value> Transaction::optimistic_read_impl(const Store& store, Key k
 
 std::optional<std::vector<Value>> Transaction::optimistic_scan(const Store& store) {
     panic_if_not_active();
+    panic_if_not_mode(Mode::Optimistic);
     std::vector<Value> values;
     for (const auto key : store.key_range()) {
         const auto value = optimistic_read_impl(store, key);
@@ -137,10 +189,165 @@ std::optional<std::vector<Value>> Transaction::optimistic_scan(const Store& stor
 
 std::expected<void, CommitError> Transaction::optimistic_commit(const Store& store) {
     panic_if_not_active();
+    panic_if_not_mode(Mode::Optimistic);
     return commit(store);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Pessimistic reads and read locks
+
+Transaction::LockResult Transaction::acquire_read_lock(const Version* version) const {
+    auto end = version->end.load(std::memory_order_acquire);
+    while (true) {
+        if (!word::is_txn(end)) {
+            if (end != word::INFINITE) {
+                // A newer version was committed after we chose our read time.
+                return LockResult::NotLatest;
+            }
+            if (version->end.compare_exchange_weak(end, word::lock(std::nullopt, 1, false),
+                                                   std::memory_order_acq_rel,
+                                                   std::memory_order_acquire)) {
+                return LockResult::Locked;
+            }
+            continue;
+        }
+        if (word::no_more_read_locks(end) || word::read_count(end) == word::READ_COUNT_MAX) {
+            return LockResult::Failed;
+        }
+        // The first read lock on a write-locked version makes the writer wait
+        // for us. Register that before publishing the lock (see Store::install_update).
+        const bool first_on_write_locked = word::has_writer(end) && word::read_count(end) == 0;
+        // Saved because a failed compare_exchange below overwrites `end`.
+        const auto writer = word::txn(end);
+        if (first_on_write_locked) {
+            switch (manager_->add_wait_for(writer)) {
+            case TransactionManager::AddWaitFor::Added:
+                break;
+            case TransactionManager::AddWaitFor::Refused:
+                // The writer is already precommitting; it will be serialized before us.
+                return LockResult::Failed;
+            case TransactionManager::AddWaitFor::NotFound:
+                // The writer terminated and has finalized the field.
+                end = version->end.load(std::memory_order_acquire);
+                continue;
+            }
+        }
+        if (version->end.compare_exchange_weak(end, end + word::READ_COUNT_ONE,
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
+            return LockResult::Locked;
+        }
+        if (first_on_write_locked) {
+            manager_->release_wait_for(writer);
+        }
+    }
+}
+
+void Transaction::release_read_lock(const Version* version) const {
+    auto end = version->end.load(std::memory_order_acquire);
+    while (true) {
+        const auto readers = word::read_count(end);
+        if (readers == 0) {
+            throw std::logic_error("releasing a read lock that isn't held");
+        }
+        if (word::has_writer(end) && readers == 1) {
+            // On the last read lock on a write-locked version, set NoMoreReadLocks first, since this
+            // may be the writer's last dependency and it may precommit right after
+            const auto writer = word::txn(end);
+            if (version->end.compare_exchange_weak(end, word::lock(writer, 0, true),
+                                                   std::memory_order_acq_rel,
+                                                   std::memory_order_acquire)) {
+                manager_->release_wait_for(writer);
+                return;
+            }
+            continue;
+        }
+        const auto desired = readers == 1 && !word::has_writer(end) ? word::INFINITE
+                                                                    : end - word::READ_COUNT_ONE;
+        if (version->end.compare_exchange_weak(end, desired, std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+void Transaction::release_read_locks() {
+    for (const Version* version : std::exchange(read_locks_, {})) {
+        release_read_lock(version);
+    }
+}
+
+std::expected<Value, ReadError> Transaction::pessimistic_read(const Store& store, Key key) {
+    panic_if_not_active();
+    panic_if_not_mode(Mode::Pessimistic);
+    return pessimistic_read_impl(store, key);
+}
+
+std::expected<Value, ReadError> Transaction::pessimistic_read_impl(const Store& store, Key key) {
+    while (true) {
+        // Serializable pessimistic reads use the current time, so they see the
+        // latest committed version.
+        const auto read_time = manager_->current_time();
+        const Version* visible = nullptr;
+        for (const Version* version = store.get_latest_version(key); version;
+             version = version->previous) {
+            if (version->is_visible_at(read_time, metadata_->id, *manager_)) {
+                visible = version;
+                break;
+            }
+        }
+        if (!visible) {
+            return std::unexpected(ReadError::NotFound);
+        }
+        const auto value = visible->value.load(std::memory_order_relaxed);
+        if (visible->begin.load(std::memory_order_acquire) == word::of(metadata_->id) ||
+            std::ranges::find(read_locks_, visible) != read_locks_.end()) {
+            // Our own new version, or already locked.
+            return value;
+        }
+        switch (acquire_read_lock(visible)) {
+        case LockResult::Locked:
+            read_locks_.push_back(visible);
+            return value;
+        case LockResult::NotLatest:
+            continue;
+        case LockResult::Failed:
+            return std::unexpected(ReadError::LockFailed);
+        }
+    }
+}
+
+std::expected<std::vector<Value>, ReadError> Transaction::pessimistic_scan(const Store& store) {
+    panic_if_not_active();
+    panic_if_not_mode(Mode::Pessimistic);
+    std::vector<Value> values;
+    for (const auto key : store.key_range()) {
+        const auto value = pessimistic_read_impl(store, key);
+        if (!value) {
+            return std::unexpected(value.error());
+        }
+        values.push_back(*value);
+    }
+    return values;
+}
+
+std::expected<void, CommitError> Transaction::pessimistic_commit(const Store& store) {
+    panic_if_not_active();
+    panic_if_not_mode(Mode::Pessimistic);
+    return commit(store);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared by both modes
+
 std::expected<void, CommitError> Transaction::commit(const Store& store) {
+    // Wait until nobody holds a read lock on a version we updated, then refuse new wait-fors 
+    // so we can't be postponed further.
+    if (!wait_for_dependencies()) {
+        abort(store);
+        return std::unexpected(CommitError::WaitTimeout);
+    }
+
     // Enter Preparing before taking the end timestamp. A reader that later sees us as Active
     // must have taken its begin timestamp before our end timestamp (all seq_cst), so treating
     // our versions as invisible/still-current is correct. A reader that sees PREPARING_PENDING
@@ -148,6 +355,10 @@ std::expected<void, CommitError> Transaction::commit(const Store& store) {
     metadata_->status_.store(PREPARING_PENDING);
     const Timestamp end_ts{manager_->next_timestamp_.fetch_add(1)};
     metadata_->status_.store(encode(PREPARING, end_ts));
+
+    // Read locks are released only now, after we have our end timestamp, so a writer waiting on
+    // them gets a later end timestamp than ours.
+    release_read_locks();
 
     // For optimistic reads, every version read must still be current as of end_ts.
     const auto me = metadata_->id;
@@ -163,6 +374,10 @@ std::expected<void, CommitError> Transaction::commit(const Store& store) {
                 if (!word::is_txn(end)) {
                     // Infinity is larger than any timestamp
                     return end_ts < word::ts(end);
+                }
+                if (!word::has_writer(end)) {
+                    // Read locked only, still infinity
+                    return true;
                 }
                 const auto writer = word::txn(end);
                 if (writer == me) {
@@ -207,7 +422,7 @@ std::expected<void, CommitError> Transaction::commit(const Store& store) {
     // Validation successful
     metadata_->status_.store(encode(COMMITTED, end_ts));
 
-    // Replace our ID with the end timestamp in the versions we wrote. This also
+    // Postprocessing: replace our ID with the end timestamp in the versions we wrote. This also
     // releases our write locks.
     for (const auto& [key, entry] : std::exchange(write_set_, {})) {
         entry.new_version->begin.store(word::of(end_ts), std::memory_order_release);
@@ -215,6 +430,30 @@ std::expected<void, CommitError> Transaction::commit(const Store& store) {
     }
     manager_->remove(metadata_->id);
     return {};
+}
+
+bool Transaction::wait_for_dependencies() const {
+    const auto try_close = [&] {
+        std::uint64_t expected = 0;
+        return metadata_->wait_for_.compare_exchange_strong(expected, NO_MORE_WAIT_FORS);
+    };
+    if (try_close()) {
+        return true;
+    }
+    // Dependencies go away when other transactions finish normal processing, which is usually
+    // microseconds. A deadlock never resolves, so give up after the timeout.
+    const auto deadline = std::chrono::steady_clock::now() + manager_->wait_timeout_;
+    while (true) {
+        for (int i = 0; i < 64; i++) {
+            if (try_close()) {
+                return true;
+            }
+        }
+        if (std::chrono::steady_clock::now() > deadline) {
+            return false;
+        }
+        std::this_thread::yield();
+    }
 }
 
 std::expected<void, WriteError> Transaction::write(const Store& store, Key key, Value value) {
@@ -225,9 +464,15 @@ std::expected<void, WriteError> Transaction::write(const Store& store, Key key, 
         found->second.new_version->value.store(value, std::memory_order_relaxed);
         return {};
     }
-    auto entry = store.install_update(key, value, *metadata_, metadata_->begin_ts, *manager_);
+    // Pessimistic transactions work on the latest committed version, like their reads.
+    const auto read_ts =
+        mode_ == Mode::Optimistic ? metadata_->begin_ts : manager_->current_time();
+    auto entry = store.install_update(key, value, *metadata_, read_ts, *manager_, read_locks_);
     if (!entry) {
         return std::unexpected(entry.error());
+    }
+    if (entry->upgraded_read_lock) {
+        std::erase(read_locks_, entry->old);
     }
     write_set_.emplace(key, *entry);
     return {};
@@ -239,8 +484,9 @@ void Transaction::abort(const Store& store) {
         throw std::logic_error("transaction must be active or preparing");
     }
     metadata_->status_.store(encode(ABORTED));
+    release_read_locks();
     for (const auto& [key, entry] : std::exchange(write_set_, {})) {
-        store.undo_update(entry);
+        store.undo_update(entry, metadata_->id);
     }
     // Every field holding our ID has been reset, so we can leave the transaction table.
     manager_->remove(metadata_->id);

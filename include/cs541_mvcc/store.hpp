@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <ranges>
+#include <span>
 #include <vector>
 
 namespace cs541_mvcc {
@@ -20,9 +21,10 @@ class Store {
 
     std::expected<WriteEntry, WriteError> install_update(Key key, Value value, TxnMetadata& writer,
                                                          Timestamp read_ts,
-                                                         const TransactionManager& manager) const;
+                                                         const TransactionManager& manager,
+                                                         std::span<const Version* const> read_locks) const;
 
-    void undo_update(const WriteEntry& entry) const;
+    void undo_update(const WriteEntry& entry, TxnId writer) const;
     friend class Transaction;
 
 public:
