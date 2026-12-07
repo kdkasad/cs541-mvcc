@@ -8,7 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # For mutexes (and threads once we get to that)
 find_package(Threads REQUIRED)
 
-add_library(cs541_mvcc src/store.cpp src/transaction.cpp src/version.cpp)
+add_library(cs541_mvcc src/adaptive.cpp src/store.cpp src/transaction.cpp src/version.cpp)
 target_include_directories(cs541_mvcc PUBLIC include)
 target_compile_features(cs541_mvcc PUBLIC cxx_std_23)
 target_link_libraries(cs541_mvcc PUBLIC Threads::Threads)
@@ -62,6 +62,9 @@ if(BUILD_TESTING)
         pessimistic_write_skew_is_prevented
         pessimistic_concurrent_write_skew_is_prevented
         pessimistic_abort_releases_locks
+        adaptive_switches_to_faster_mode
+        adaptive_stays_in_faster_mode
+        adaptive_follows_changing_conditions
     )
         add_test(NAME ${test_name} COMMAND cs541_mvcc_tests ${test_name})
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 60)

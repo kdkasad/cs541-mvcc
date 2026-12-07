@@ -559,6 +559,74 @@ void pessimistic_abort_releases_locks() {
     ASSERT(writer.pessimistic_commit(store).has_value());
 }
 
+// ---- Automatic mode switching ----
+
+// Synthetic workers whose commit rate depends on the mode: `fast` commits ~10x faster. Returns
+// after `duration`, with the controller stopped.
+template <class FastMode>
+static void run_synthetic_workers(AdaptiveController& controller, FastMode fast,
+                                  std::chrono::milliseconds duration) {
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> workers;
+    for (int i = 0; i < 4; i++) {
+        workers.emplace_back([&] {
+            auto& counter = controller.register_thread();
+            while (!stop) {
+                counter.record_commit();
+                std::this_thread::sleep_for(controller.mode() == fast() ? std::chrono::microseconds(50)
+                                                                        : std::chrono::microseconds(500));
+            }
+        });
+    }
+    controller.start();
+    std::this_thread::sleep_for(duration);
+    controller.stop();
+    stop = true;
+    for (auto& worker : workers) {
+        worker.join();
+    }
+}
+
+void adaptive_switches_to_faster_mode() {
+    AdaptiveController controller({.window = std::chrono::milliseconds(10),
+                                   .settle = std::chrono::milliseconds(2),
+                                   .probe_every = 5,
+                                   .initial = Mode::Optimistic});
+    run_synthetic_workers(controller, [] { return Mode::Pessimistic; },
+                          std::chrono::milliseconds(300));
+    ASSERT(controller.mode() == Mode::Pessimistic);
+    ASSERT(controller.switches() >= 1);
+}
+
+void adaptive_stays_in_faster_mode() {
+    AdaptiveController controller({.window = std::chrono::milliseconds(10),
+                                   .settle = std::chrono::milliseconds(2),
+                                   .probe_every = 5,
+                                   .initial = Mode::Optimistic});
+    run_synthetic_workers(controller, [] { return Mode::Optimistic; },
+                          std::chrono::milliseconds(300));
+    ASSERT(controller.mode() == Mode::Optimistic);
+    ASSERT_EQ(std::size_t{0}, controller.switches());
+}
+
+// The faster mode flips halfway through, the controller should follow it.
+void adaptive_follows_changing_conditions() {
+    AdaptiveController controller({.window = std::chrono::milliseconds(10),
+                                   .settle = std::chrono::milliseconds(2),
+                                   .probe_every = 5,
+                                   .initial = Mode::Optimistic});
+    const auto flip_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    run_synthetic_workers(
+        controller,
+        [&] {
+            return std::chrono::steady_clock::now() < flip_at ? Mode::Pessimistic
+                                                               : Mode::Optimistic;
+        },
+        std::chrono::milliseconds(600));
+    ASSERT(controller.mode() == Mode::Optimistic);
+    ASSERT(controller.switches() >= 2);
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) {
         return 2;
@@ -683,6 +751,18 @@ int main(int argc, char** argv) {
         }
         if (std::string_view(argv[1]) == "pessimistic_concurrent_write_skew_is_prevented") {
             pessimistic_concurrent_write_skew_is_prevented();
+            return 0;
+        }
+        if (std::string_view(argv[1]) == "adaptive_switches_to_faster_mode") {
+            adaptive_switches_to_faster_mode();
+            return 0;
+        }
+        if (std::string_view(argv[1]) == "adaptive_stays_in_faster_mode") {
+            adaptive_stays_in_faster_mode();
+            return 0;
+        }
+        if (std::string_view(argv[1]) == "adaptive_follows_changing_conditions") {
+            adaptive_follows_changing_conditions();
             return 0;
         }
         if (std::string_view(argv[1]) == "pessimistic_abort_releases_locks") {
